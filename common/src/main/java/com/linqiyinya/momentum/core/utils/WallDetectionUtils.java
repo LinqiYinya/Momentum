@@ -1,8 +1,10 @@
 package com.linqiyinya.momentum.core.utils;
 
+import com.linqiyinya.momentum.Constants;
 import com.linqiyinya.momentum.core.context.PlayerMomentumContext;
 import com.linqiyinya.momentum.core.context.WallContact;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
@@ -15,6 +17,9 @@ import java.util.Comparator;
 import java.util.List;
 
 public class WallDetectionUtils {
+    // 查询区域各面向内收缩的距离（格），大于原版实体查询的 1.0E-7 容差，排除纯贴边接触。
+    private static final double WALL_QUERY_INSET = 1.0E-5;
+
     // 顺序对应现有网络编号。
     private static final Vec3[] WALL_NORMALS = {
             new Vec3(0, 0, -1),
@@ -43,9 +48,90 @@ public class WallDetectionUtils {
 
     public static void detectWall(Player player, PlayerMomentumContext context) {
         // 先保存本 tick 的完整候选，供每个动作根据自身条件独立选择。
-        context.setWallCandidates(collectWalls(player, context.getInputVec(), true));
+        List<WallContact> walls = collectWalls(player, context.getInputVec(), true);
+        boolean logDetection = Constants.LOG.isDebugEnabled();
+        boolean changed = logDetection && wallResultsChanged(context.getWallCandidates(), walls);
+        context.setWallCandidates(walls);
         // 已绑定的墙面只刷新检测数据；选墙和解绑由动作判定、状态切换负责。
         refreshActiveWall(context);
+        // 只在常规本地检测后记录；候选变化立即记录，稳定期间每秒采样一次。
+        if (logDetection && (changed || player.tickCount % 20 == 0)) {
+            logEntityWallDetection(player, context, changed);
+        }
+    }
+
+    private static boolean wallResultsChanged(List<WallContact> previous, List<WallContact> current) {
+        if (previous.size() != current.size()) return true;
+        for (int i = 0; i < current.size(); i++) {
+            WallContact before = previous.get(i);
+            WallContact after = current.get(i);
+            // 视角和输入角度持续变化，交给定时采样；这里比较方向、边缘和回拉高度。
+            if (!before.normal().equals(after.normal()) || before.hasFaceWall() != after.hasFaceWall() ||
+                    before.hasLedge() != after.hasLedge() || before.ledgeOffsetY() != after.ledgeOffsetY()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void logEntityWallDetection(Player player, PlayerMomentumContext context, boolean changed) {
+        AABB box = player.getBoundingBox();
+        double reach = 0.5;
+        // 与原版 getEntityCollisions 的查询容差对应，用于区分贴边命中和实际重叠。
+        double queryTolerance = 1.0E-7;
+        List<Entity> entities = player.level().getEntities(player, box.inflate(reach + queryTolerance),
+                entity -> !entity.isSpectator() && player.canCollideWith(entity));
+        if (entities.isEmpty()) return;
+
+        List<WallContact> walls = context.getWallCandidates();
+        // 此处还未进行本 tick 的动作选择；activeBeforeActions 用来与后续状态转换日志对照。
+        Constants.LOG.debug("[WALL_DETECT] SNAPSHOT tick={} player={} dimension={} reason={} position={} movement={} " +
+                        "playerBox={} queryInset={} eyeY={} yaw={} input={} activeBeforeActions={} candidates={}",
+                player.tickCount, player.getId(), player.level().dimension().identifier(), changed ? "changed" : "sample",
+                player.position(), player.getDeltaMovement(), box, WALL_QUERY_INSET, player.getEyeY(), player.getYRot(), context.getInputVec(),
+                context.getWallNormal(), walls.stream().map(WallContact::normal).toList());
+        for (Entity entity : entities) {
+            AABB entityBox = entity.getBoundingBox();
+            Constants.LOG.debug("[WALL_DETECT] ENTITY tick={} player={} entity={} type={} entityBox={} movement={} " +
+                            "baseOverlap={} baseQueryHit={}",
+                    player.tickCount, player.getId(), entity.getId(), entity.getType(), entityBox, entity.getDeltaMovement(),
+                    box.intersects(entityBox), box.inflate(queryTolerance).intersects(entityBox));
+        }
+
+        double eyeY = player.getEyeY();
+        double topY = box.maxY;
+        double chinY = eyeY - (topY - eyeY) * 2;
+        for (int i = 0; i < WALL_NORMALS.length; i++) {
+            Vec3 normal = WALL_NORMALS[i];
+            List<Vec3> blockers = walls.stream()
+                    .filter(wall -> (wall.normal().x == 0 || wall.normal().z == 0) && wall.normal().dot(normal) > 0.5)
+                    .map(WallContact::normal).toList();
+            if (i >= 4 && !blockers.isEmpty()) {
+                Constants.LOG.debug("[WALL_DETECT] DIRECTION tick={} player={} normal={} result=skipped_by_cardinal blockers={}",
+                        player.tickCount, player.getId(), normal, blockers);
+                continue;
+            }
+
+            // 日志使用与实际查询一致的收缩范围；向上回查的补偿高度单独记录为 offsetY。
+            AABB expanded = box.expandTowards(normal.x * reach, 0, normal.z * reach).deflate(WALL_QUERY_INSET);
+            AABB chinBox = new AABB(
+                    box.minX + normal.x * reach, chinY, box.minZ + normal.z * reach,
+                    box.maxX + normal.x * reach, eyeY, box.maxZ + normal.z * reach).deflate(WALL_QUERY_INSET);
+            AABB ledgeBox = new AABB(
+                    box.minX + normal.x * reach, eyeY, box.minZ + normal.z * reach,
+                    box.maxX + normal.x * reach, topY, box.maxZ + normal.z * reach).deflate(WALL_QUERY_INSET);
+            WallContact wall = walls.stream().filter(candidate -> candidate.normal().equals(normal)).findFirst().orElse(null);
+            String result = wall == null ? "miss" : "candidate face=" + wall.hasFaceWall() + " ledge=" + wall.hasLedge() +
+                    " offsetY=" + wall.ledgeOffsetY() + " lookAngle=" + wall.lookAngle() + " inputAngle=" + wall.inputAngle();
+            Constants.LOG.debug("[WALL_DETECT] DIRECTION tick={} player={} normal={} result={} expandedBox={} " +
+                            "blockHit={} queryEntities={} strictEntities={} chinEntities={} ledgeEntities={}",
+                    player.tickCount, player.getId(), normal, result, expanded,
+                    !player.level().noBlockCollision(player, expanded),
+                    entities.stream().filter(entity -> expanded.inflate(queryTolerance).intersects(entity.getBoundingBox())).map(Entity::getId).toList(),
+                    entities.stream().filter(entity -> expanded.intersects(entity.getBoundingBox())).map(Entity::getId).toList(),
+                    entities.stream().filter(entity -> chinBox.inflate(queryTolerance).intersects(entity.getBoundingBox())).map(Entity::getId).toList(),
+                    entities.stream().filter(entity -> ledgeBox.inflate(queryTolerance).intersects(entity.getBoundingBox())).map(Entity::getId).toList());
+        }
     }
 
     public static void remoteDetectWall(Player player, PlayerMomentumContext context) {
@@ -147,7 +233,8 @@ public class WallDetectionUtils {
         Level level = player.level();
         double reach = 0.5;
         AABB expanded = box.expandTowards(normal.x * reach, 0, normal.z * reach);
-        if (requireCollision && level.noCollision(player, expanded)) return null;
+        // 只收缩查询区域，避免脚下或侧边刚好贴合的实体被重复算作多个方向的墙面。
+        if (requireCollision && level.noCollision(player, expanded.deflate(WALL_QUERY_INSET))) return null;
 
         // 2. 按眼睛高度划分上下检测区域，分别检查墙体支撑和可抓握边缘。
         double eyeY = player.getEyeY() + offset.y;
@@ -163,8 +250,8 @@ public class WallDetectionUtils {
                 box.minX + normal.x * reach, chinY, box.minZ + normal.z * reach,
                 box.maxX + normal.x * reach, eyeY, box.maxZ + normal.z * reach
         );
-        boolean hasFaceWall = !level.noCollision(player, chinBox);
-        boolean hasLedge = level.noCollision(player, ledgeBox) && hasFaceWall;
+        boolean hasFaceWall = !level.noCollision(player, chinBox.deflate(WALL_QUERY_INSET));
+        boolean hasLedge = level.noCollision(player, ledgeBox.deflate(WALL_QUERY_INSET)) && hasFaceWall;
         double ledgeOffsetY = 0;
 
         // 3. 快速下落可能跨过边缘，按当前下落速度扩大向上回查范围，记录挂墙的位置补偿。
@@ -179,7 +266,8 @@ public class WallDetectionUtils {
                         box.minX + normal.x * reach, chinY + yOff, box.minZ + normal.z * reach,
                         box.maxX + normal.x * reach, eyeY + yOff, box.maxZ + normal.z * reach
                 );
-                if (level.noCollision(player, sweepLedgeBox) && !level.noCollision(player, sweepChinBox)) {
+                if (level.noCollision(player, sweepLedgeBox.deflate(WALL_QUERY_INSET)) &&
+                        !level.noCollision(player, sweepChinBox.deflate(WALL_QUERY_INSET))) {
                     hasLedge = true;
                     ledgeOffsetY = yOff;
                     break;
